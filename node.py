@@ -1,4 +1,4 @@
-"""One node of the chat. Part 1: Lamport clock and reliable delivery."""
+"""One node of the chat. Parts 1-2: Lamport and vector clocks, reliable delivery."""
 import json
 import os
 import queue
@@ -10,8 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 
-lock = threading.Lock()                         # protects clock, log and seen_ids
+lock = threading.Lock()                         # protects clock, vc, log and seen_ids
 clock = 0                                       # Lamport clock
+vc = {}                                         # vector clock: node -> number of events
 log = []                                        # messages in the order this node got them
 seen_ids = set()                                # (sender, lamport) of received messages
 outbox = {peer: queue.Queue() for peer in PEERS}
@@ -22,7 +23,8 @@ def say(text):
     global clock
     with lock:
         clock += 1                              # sending is one event
-        message = {"text": text, "from": NODE_ID, "lamport": clock}
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        message = {"text": text, "from": NODE_ID, "lamport": clock, "vc": dict(vc)}   # a copy of the clock
         log.append(message)
         for q in outbox.values():
             q.put(message)
@@ -37,6 +39,9 @@ def receive(message):
             return
         seen_ids.add(key)
         clock = max(clock, message["lamport"]) + 1
+        for node, count in message["vc"].items():
+            vc[node] = max(vc.get(node, 0), count)
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1    # receiving is one event
         log.append(message)
 
 
