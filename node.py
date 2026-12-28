@@ -1,4 +1,4 @@
-"""One node of the chat. Parts 1-2: Lamport and vector clocks, reliable delivery."""
+"""One node of the chat. Parts 1-3: Lamport and vector clocks, reliable delivery, causal order."""
 import json
 import os
 import queue
@@ -10,12 +10,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 
-lock = threading.Lock()                         # protects clock, vc, log and seen_ids
+lock = threading.Lock()                         # protects clock, vc, log, seen_ids and waiting
 clock = 0                                       # Lamport clock
 vc = {}                                         # vector clock: node -> number of events
 log = []                                        # messages in the order this node got them
 seen_ids = set()                                # (sender, lamport) of received messages
+waiting = []                                    # messages that arrived too early
 outbox = {peer: queue.Queue() for peer in PEERS}
+
+
+def counts():
+    """How many messages from each node are in the log."""
+    result = {}
+    for m in log:
+        result[m["from"]] = result.get(m["from"], 0) + 1
+    return result
 
 
 def say(text):
@@ -24,25 +33,43 @@ def say(text):
     with lock:
         clock += 1                              # sending is one event
         vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
-        message = {"text": text, "from": NODE_ID, "lamport": clock, "vc": dict(vc)}   # a copy of the clock
+        message = {"text": text, "from": NODE_ID, "lamport": clock, "vc": dict(vc),   # a copy of the clock
+                   "seen": counts()}                     # what was in the log before this message
         log.append(message)
         for q in outbox.values():
             q.put(message)
 
 
+def ready(message):
+    """Do we already have everything the sender had?"""
+    mine = counts()
+    return all(mine.get(node, 0) >= n for node, n in message["seen"].items())
+
+
+def show(message):
+    """Put a message into the log. Only now it counts as received (caller holds the lock)."""
+    global clock
+    clock = max(clock, message["lamport"]) + 1
+    for node, count in message["vc"].items():
+        vc[node] = max(vc.get(node, 0), count)
+    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1        # receiving is one event
+    log.append(message)
+
+
 def receive(message):
     """A message from another node."""
-    global clock
     with lock:
         key = (message["from"], message["lamport"])
         if key in seen_ids:                     # a duplicate is not an event
             return
         seen_ids.add(key)
-        clock = max(clock, message["lamport"]) + 1
-        for node, count in message["vc"].items():
-            vc[node] = max(vc.get(node, 0), count)
-        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1    # receiving is one event
-        log.append(message)
+        waiting.append(message)
+        while True:                             # one shown message may unblock others
+            message = next((m for m in waiting if ready(m)), None)
+            if message is None:
+                break
+            waiting.remove(message)
+            show(message)
 
 
 def sender(peer):
