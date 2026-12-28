@@ -1,4 +1,5 @@
-"""One node of the chat. Parts 1-3: Lamport and vector clocks, reliable delivery, causal order."""
+"""One node of the chat. Parts 1-3: Lamport and vector clocks, reliable delivery, causal order.
+Part 4: replicated key-value store."""
 import json
 import os
 import queue
@@ -10,12 +11,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 
-lock = threading.Lock()                         # protects clock, vc, log, seen_ids and waiting
+lock = threading.Lock()                         # protects all the data below
 clock = 0                                       # Lamport clock
 vc = {}                                         # vector clock: node -> number of events
 log = []                                        # messages in the order this node got them
 seen_ids = set()                                # (sender, lamport) of received messages
 waiting = []                                    # messages that arrived too early
+store = {}                                      # key -> list of versions {value, vc}
+written = {}                                    # key -> highest own counter used
 outbox = {peer: queue.Queue() for peer in PEERS}
 
 
@@ -72,6 +75,30 @@ def receive(message):
             show(message)
 
 
+def after(x, y):
+    """Is clock x the same as y or later: every counter is at least as large?"""
+    return all(x.get(node, 0) >= n for node, n in y.items())
+
+
+def merge(key, new):
+    """Add a version unless we already have it or a newer one (caller holds the lock)."""
+    versions = store.get(key, [])
+    if any(after(old["vc"], new["vc"]) for old in versions):
+        return
+    store[key] = [old for old in versions if not after(new["vc"], old["vc"])] + [new]
+
+
+def put(key, value, context):
+    """A client writes through this node."""
+    with lock:
+        counter = max(written.get(key, 0), context.get(NODE_ID, 0)) + 1     # never used twice
+        written[key] = counter
+        version = {"value": value, "vc": {**context, NODE_ID: counter}}
+        merge(key, version)
+        for q in outbox.values():
+            q.put({"key": key, "version": version})
+
+
 def sender(peer):
     """Background thread: deliver messages to one peer, retry until it answers."""
     while True:
@@ -105,19 +132,32 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = list(store.get(self.path[4:], []))
+            return self.reply(200, {"versions": versions})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":
             say(self.body()["text"])
             return self.reply(200, {})
         if self.path == "/internal":                        # node to node
-            receive(self.body())
+            message = self.body()
+            if "key" in message:                            # a version of a key
+                with lock:
+                    merge(message["key"], message["version"])
+            else:                                           # a chat message
+                receive(message)
             return self.reply(200, {})
-        self.reply(404, {"error": "not implemented"})
+        self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            request = self.body()
+            put(self.path[4:], request["value"], request.get("context", {}))
+            return self.reply(200, {})
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
