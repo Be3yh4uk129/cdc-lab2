@@ -1,25 +1,35 @@
 """One node of the chat. Parts 1-3: Lamport and vector clocks, reliable delivery, causal order.
-Part 4: replicated key-value store."""
+Part 4: replicated key-value store.  Part 6: Chandy-Lamport snapshot."""
 import json
 import os
 import queue
 import threading
 import time
+import uuid
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 
-lock = threading.Lock()                         # protects all the data below
+lock = threading.RLock()                        # protects all the data below
 clock = 0                                       # Lamport clock
 vc = {}                                         # vector clock: node -> number of events
 log = []                                        # messages in the order this node got them
-seen_ids = set()                                # (sender, lamport) of received messages
 waiting = []                                    # messages that arrived too early
 store = {}                                      # key -> list of versions {value, vc}
 written = {}                                    # key -> highest own counter used
-outbox = {peer: queue.Queue() for peer in PEERS}
+balance = 1000
+snapshots = {}                                  # id -> what this node recorded
+outbox = {peer.split(":")[0]: queue.Queue() for peer in PEERS}      # node name -> messages to send
+sent = {name: 0 for name in outbox}             # number of the last message to each node
+received = {name: 0 for name in outbox}         # number of the last message from each node
+
+
+def send(name, kind, data):
+    """Queue a message for one node. Numbered, so the receiver can drop repeats (caller holds the lock)."""
+    sent[name] += 1
+    outbox[name].put({"from": NODE_ID, "number": sent[name], "kind": kind, "data": data})
 
 
 def counts():
@@ -39,8 +49,8 @@ def say(text):
         message = {"text": text, "from": NODE_ID, "lamport": clock, "vc": dict(vc),   # a copy of the clock
                    "seen": counts()}                     # what was in the log before this message
         log.append(message)
-        for q in outbox.values():
-            q.put(message)
+        for name in outbox:
+            send(name, "chat", message)
 
 
 def ready(message):
@@ -62,10 +72,6 @@ def show(message):
 def receive(message):
     """A message from another node."""
     with lock:
-        key = (message["from"], message["lamport"])
-        if key in seen_ids:                     # a duplicate is not an event
-            return
-        seen_ids.add(key)
         waiting.append(message)
         while True:                             # one shown message may unblock others
             message = next((m for m in waiting if ready(m)), None)
@@ -95,14 +101,53 @@ def put(key, value, context):
         written[key] = counter
         version = {"value": value, "vc": {**context, NODE_ID: counter}}
         merge(key, version)
-        for q in outbox.values():
-            q.put({"key": key, "version": version})
+        for name in outbox:
+            send(name, "kv", {"key": key, "version": version})
+
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        balance -= amount                       # the money leaves at once
+        send(to, "money", amount)
+
+
+def record(snapshot_id):
+    """Save our balance, start recording all incoming channels, send markers (caller holds the lock)."""
+    snapshots[snapshot_id] = {"balance": balance,
+                              "in_flight": {name: [] for name in outbox},
+                              "open": set(outbox)}          # channels still being recorded
+    for name in outbox:
+        send(name, "marker", snapshot_id)
+
+
+def deliver(envelope):
+    """A message from another node."""
+    global balance
+    name, kind, data = envelope["from"], envelope["kind"], envelope["data"]
+    with lock:
+        if envelope["number"] <= received[name]:            # a repeat
+            return
+        received[name] = envelope["number"]
+        if kind == "chat":
+            receive(data)
+        elif kind == "kv":
+            merge(data["key"], data["version"])
+        elif kind == "money":
+            balance += data
+            for snapshot in snapshots.values():
+                if name in snapshot["open"]:                # it was in flight
+                    snapshot["in_flight"][name].append(data)
+        elif kind == "marker":
+            if data not in snapshots:
+                record(data)
+            snapshots[data]["open"].discard(name)           # nothing more from this channel
 
 
 def sender(peer):
     """Background thread: deliver messages to one peer, retry until it answers."""
     while True:
-        message = outbox[peer].get()
+        message = outbox[peer.split(":")[0]].get()
         data = json.dumps(message).encode()
         while True:
             try:
@@ -132,6 +177,16 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            with lock:
+                found = snapshots.get(self.path[10:])
+                if found is not None:
+                    found = {"done": not found["open"], "balance": found["balance"],
+                             "in_flight": {n: list(v) for n, v in found["in_flight"].items()}}
+            return self.reply(200, found) if found else self.reply(404, {"error": "unknown snapshot"})
         if self.path.startswith("/kv/"):
             with lock:
                 versions = list(store.get(self.path[4:], []))
@@ -142,13 +197,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/say":
             say(self.body()["text"])
             return self.reply(200, {})
+        if self.path == "/transfer":
+            request = self.body()
+            transfer(request["to"], request["amount"])
+            return self.reply(200, {})
+        if self.path == "/snapshot":
+            snapshot_id = uuid.uuid4().hex
+            with lock:
+                record(snapshot_id)
+            return self.reply(200, {"id": snapshot_id})
         if self.path == "/internal":                        # node to node
-            message = self.body()
-            if "key" in message:                            # a version of a key
-                with lock:
-                    merge(message["key"], message["version"])
-            else:                                           # a chat message
-                receive(message)
+            deliver(self.body())
             return self.reply(200, {})
         self.reply(404, {"error": "not found"})
 
